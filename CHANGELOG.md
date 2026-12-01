@@ -4,6 +4,21 @@
 
 ---
 
+## [1.2.0] - 2026-12-01
+
+### Added
+- **非侵入式三标签页（`实时 | 审计 | 趋势`）与审计/趋势增强**（[`src/ui/`](./src/ui/app.js), [`scripts/server.mjs`](./scripts/server.mjs), [`docs/specs/SPEC-002-v1.2-audit-search-sync-hooks.md`](./docs/specs/SPEC-002-v1.2-audit-search-sync-hooks.md)）：
+  - 在 `实时` 页新增近期 `tok/s` 输出速度 SVG 折线图与掉缓存轮次标红；
+  - 新增 `审计`（`audit`）页与 `telemetry_audit` 工具，提供单次请求明细、短间隔（≤3 分钟）异常掉缓存筛选、工具频次/失败率/耗时画像，以及报错信息一键复制与宿主原生 `com.google.antigravity/toggle-aux-pane` 侧栏文件预览；
+  - 在 `趋势`（`trends`）页将周期切换简化为 `本周 / 本月`（对齐周一重置与自然月边界），新增当年周一风格自然年活跃热力图（首末缺格采用自适应主题底色空白方块占位、周五与周六行间距加宽、当年未到来日期虚线禁用、默认自动滚至今日）与纯按选中日期零延迟联动的 24 小时活跃分布，以及 OneDrive 多设备汇总卡片（因宿主已内置 `Ctrl+K` 对话搜索，精简冗余的独立搜索标签页）。
+- **Windows OneDrive 纯指标多设备同步**（[`scripts/sync-store.mjs`](./scripts/sync-store.mjs), `telemetry_sync`）：自动探测 `%OneDrive%\TokenPulseSync` 并以 60 秒节流原子写入 90 天每日纯数字 JSON（严格零正文、零标题、零路径外泄）。
+- **官方生命周期 Hooks 零 Token 主动提醒**（[`hooks.json`](./hooks.json), [`scripts/hook-runner.mjs`](./scripts/hook-runner.mjs)）：`PostInvocation` 在上下文 ≥ 75% 或发生异常掉缓存时通过 `systemMessage: ""` + `metadata.user_markdown` 去重注入仅用户可见的提醒条；`PostToolUse` 静默记录工具调用日志至 `${PLUGIN_DATA}/tool-metrics.jsonl`。
+
+### Security & Fixed
+- **修复 `BUG-003`：点击热力图日期方块后 `renderTrends()` 重建 DOM 导致横向滚动条弹回最左且缺少 24h 联动反馈**（[`src/ui/app.js`](./src/ui/app.js), [`src/ui/styles.css`](./src/ui/styles.css), [`test/verify.mjs`](./test/verify.mjs)）：点击日期方块改为纯局部更新（仅切换 `.selected` / `aria-pressed`、更新 `#heatmap-readout` 与 `#hourly-section`，附带「回到今天」按钮与粗线选中态），整体重绘前记忆并还原 `#heatmap-scroll.scrollLeft`，首次展开或切换至 `趋势` 页后再按 `todayCol` 自动定位，彻底消除弹回跳动。
+
+---
+
 ## [1.1.0] - 2026-11-26
 
 ### Added

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
@@ -22,11 +23,18 @@ function assertNoCostFields(obj, label) {
 
 async function verifySqliteReader() {
   const readerUrl = pathToFileURL(path.join(DEPLOY_DIR, 'scripts/sqlite-reader.mjs')).href;
-  const { getSnapshot, getAnalytics, getDiagnostics } = await import(readerUrl);
+  const {
+    getSnapshot,
+    getAudit,
+    getAnalytics,
+    inspectSingleConversation,
+    getDiagnostics,
+  } = await import(readerUrl);
 
   const diag = getDiagnostics();
   assert.ok(diag.parsedCount > 0, `Expected parsedCount > 0, got ${diag.parsedCount}`);
   assert.equal(diag.errorCount, 0, `Expected 0 parse errors, got ${JSON.stringify(diag.errors)}`);
+  assert.equal(diag.hooksConfigured, true, 'Expected hooksConfigured=true');
 
   const snapAll = getSnapshot({ surface: 'all' });
   assert.ok(snapAll.activeSession, 'Expected an activeSession in snapshot');
@@ -37,6 +45,7 @@ async function verifySqliteReader() {
   );
   assert.equal(typeof snapAll.activeSession.lastTps, 'number', 'Expected numeric lastTps');
   assert.equal(typeof snapAll.activeSession.avgTps, 'number', 'Expected numeric avgTps');
+  assert.ok(Array.isArray(snapAll.speedSeries), 'Expected speedSeries array');
 
   assert.ok(snapAll.calendarWeek, 'Expected calendarWeek summary');
   assert.ok(
@@ -64,15 +73,243 @@ async function verifySqliteReader() {
   assert.ok(snapDesktop.surfaceCounts.desktop >= 1, 'Expected desktop sessions');
   assert.ok(snapCli.surfaceCounts.cli >= 0, 'Expected valid cli count');
 
-  const analytics7 = getAnalytics({ surface: 'all', days: 7 });
-  const analytics30 = getAnalytics({ surface: 'all', days: 30 });
-  assert.equal(analytics7.daily.length, 7);
-  assert.equal(analytics30.daily.length, 30);
-  assertNoCostFields(analytics7, 'analytics7');
+  const auditAll = getAudit({ surface: 'all', onlyAnomalies: false });
+  assert.ok(auditAll.totalRequests > 0, 'Expected audit totalRequests > 0');
+  assert.ok(auditAll.recentRequests.length > 0, 'Expected recentRequests');
+  assert.ok(auditAll.toolStats.length > 0, 'Expected toolStats');
+  assertNoCostFields(auditAll, 'audit');
+
+  const analyticsWeek = getAnalytics({ surface: 'all', period: 'week' });
+  const analyticsMonth = getAnalytics({ surface: 'all', period: 'month' });
+  assert.equal(analyticsWeek.period, 'week');
+  assert.equal(analyticsMonth.period, 'month');
+  assert.equal(analyticsWeek.daily.length, 7, 'Calendar week must have 7 buckets (Mon-Sun)');
+  assert.ok(
+    analyticsMonth.daily.length >= 28 && analyticsMonth.daily.length <= 31,
+    `Calendar month must have 28-31 buckets, got ${analyticsMonth.daily.length}`
+  );
+  assert.ok(analyticsWeek.daily.some((d) => d.isToday), 'Calendar week must mark today');
+  assert.ok(analyticsMonth.daily.some((d) => d.isToday), 'Calendar month must mark today');
+
+  const hy = analyticsWeek.heatmapYear;
+  assert.ok(hy && Array.isArray(hy.cells), 'Expected heatmapYear object');
+  assert.equal(hy.cells.length % 7, 0, 'heatmapYear cells must be complete 7-row columns');
+  assert.ok(hy.cells.every((c, idx) => c.row === idx % 7 && c.col === Math.floor(idx / 7)), 'Every cell row/col must align Monday-first');
+  const expectedLead = (new Date(hy.year, 0, 1).getDay() + 6) % 7;
+  assert.equal(hy.leadingPads, expectedLead, 'leadingPads must match Monday-first Jan 1 offset');
+  const realCells = hy.cells.filter((c) => !c.pad);
+  assert.equal(realCells.length, hy.daysInYear, 'Real day count must equal daysInYear');
+  assert.equal(realCells[0].d, `${hy.year}-01-01`, 'First real cell must be Jan 1');
+  assert.equal(realCells[realCells.length - 1].d, `${hy.year}-12-31`, 'Last real cell must be Dec 31');
+  assert.equal(realCells.filter((c) => c.isToday).length, 1, 'Exactly one cell must have isToday=true');
+  assert.equal(analyticsWeek.hourly24.length, 24, 'Expected 24-hour distribution buckets');
+  assert.ok(analyticsWeek.hourlyByDay && typeof analyticsWeek.hourlyByDay === 'object', 'Expected sparse hourlyByDay map');
+  assertNoCostFields(analyticsWeek, 'analyticsWeek');
+
+  const single = inspectSingleConversation(snapAll.activeSession.id);
+  assert.ok(single && single.contextLimit > 0, 'Expected inspectSingleConversation to return active session');
 
   console.log(
-    `[PASS] sqlite-reader: ${diag.parsedCount} DBs parsed in ${diag.scanMs}ms (0 errors), active=${snapAll.activeSession.modelLabel} ${snapAll.activeSession.turnsCount}t/${snapAll.activeSession.stepCount}s @ ${snapAll.activeSession.lastTps} tok/s`
+    `[PASS] sqlite-reader: ${diag.parsedCount} DBs, audit=${auditAll.totalRequests} (${auditAll.anomalyCount} anomalies), heatmap=${hy.year}(${hy.daysInYear}d)`
   );
+}
+
+async function verifySyncStore() {
+  const syncUrl = pathToFileURL(path.join(DEPLOY_DIR, 'scripts/sync-store.mjs')).href;
+  const { syncLocalMetrics } = await import(syncUrl);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-sync-'));
+  const dataDir = path.join(tmpRoot, 'pdata');
+  const syncDir = path.join(tmpRoot, 'onedrive-sync');
+  fs.mkdirSync(syncDir, { recursive: true });
+
+  try {
+    const now = Date.now();
+    const todayKey = new Date(now).toISOString().slice(0, 10);
+    // Fake peer device JSON
+    fs.writeFileSync(
+      path.join(syncDir, 'device-laptop-peer.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        deviceId: 'laptop-peer',
+        platform: 'win32',
+        updatedAtMs: now - 5000,
+        days: [
+          {
+            dayKey: todayKey,
+            totalTokens: 120_000,
+            inputTokens: 20_000,
+            cacheReadTokens: 90_000,
+            outputTokens: 10_000,
+            thinkingTokens: 4_000,
+            turnsCount: 5,
+            families: { gemini4: 120_000, flash: 0, claude: 0, other: 0 },
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const syntheticConvs = [
+      {
+        id: 'secret-conv-id',
+        title: 'Secret Title Should Never Sync',
+        project: 'SecretProject',
+        turns: [
+          {
+            timestampMs: now,
+            totalTokens: 50_000,
+            inputTokens: 10_000,
+            cacheReadTokens: 35_000,
+            outputTokens: 5_000,
+            thinkingTokens: 1_000,
+            family: 'gemini4',
+          },
+        ],
+      },
+    ];
+
+    const res = syncLocalMetrics(syntheticConvs, {
+      force: true,
+      customDataDir: dataDir,
+      overrideSyncDir: syncDir,
+      deviceId: 'desktop-main',
+    });
+
+    assert.equal(res.enabled, true);
+    assert.equal(res.devices.length, 2, 'Expected 2 merged devices');
+    assert.equal(res.combined7dTotal, 170_000, 'Expected combined 7d tokens across 2 devices');
+
+    const writtenJson = fs.readFileSync(path.join(syncDir, 'device-desktop-main.json'), 'utf8');
+    assert.equal(/Secret|title|project|prompt|path|content/i.test(writtenJson), false, 'Sync payload must contain zero text/titles');
+    console.log('[PASS] sync-store: multi-device merge & strict pure-numeric privacy verified');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function encodeVarint(n) {
+  let v = BigInt(n);
+  const bytes = [];
+  while (v >= 0x80n) {
+    bytes.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  bytes.push(Number(v));
+  return Buffer.from(bytes);
+}
+
+function pbVarintField(fn, val) {
+  return Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(val)]);
+}
+
+function pbBytesField(fn, buf) {
+  return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(buf.length), buf]);
+}
+
+function buildSyntheticGenBlob({ inputTokens, cacheReadTokens, outputTokens, contextUsed, contextLimit }) {
+  const tokenInfo = Buffer.concat([
+    pbVarintField(2, inputTokens),
+    pbVarintField(3, outputTokens),
+    pbVarintField(5, cacheReadTokens),
+  ]);
+  const ctxInner = Buffer.concat([pbVarintField(1, contextUsed), pbVarintField(4, contextLimit)]);
+  const ctxOuter = pbBytesField(10, ctxInner);
+  const genInfo = Buffer.concat([
+    pbVarintField(3, 1532),
+    pbBytesField(4, tokenInfo),
+    pbBytesField(9, ctxOuter),
+    pbBytesField(21, Buffer.from('Gemini 4 Test', 'utf8')),
+  ]);
+  return pbBytesField(1, genInfo);
+}
+
+function verifyHookRunner() {
+  const hookScript = path.join(DEPLOY_DIR, 'scripts/hook-runner.mjs');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-hook-'));
+  const geminiDir = path.join(tmpRoot, 'gemini');
+  const convsDir = path.join(geminiDir, 'antigravity', 'conversations');
+  const dataDir = path.join(tmpRoot, 'pdata');
+  fs.mkdirSync(convsDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const env = {
+    ...process.env,
+    ANTIGRAVITY_GEMINI_DIR: geminiDir,
+    PLUGIN_DATA: dataDir,
+  };
+
+  try {
+    // 1. PostToolUse logging
+    const toolOut = execFileSync(process.execPath, [hookScript], {
+      input: JSON.stringify({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-hook-test',
+        toolCall: { id: 'c1', name: 'run_command', args: {} },
+      }),
+      env,
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(toolOut.trim()), {});
+    assert.ok(fs.existsSync(path.join(dataDir, 'tool-metrics.jsonl')), 'PostToolUse must write tool-metrics.jsonl');
+
+    // 2. Malformed JSON must never crash hook
+    const badOut = execFileSync(process.execPath, [hookScript], {
+      input: '{bad json',
+      env,
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(badOut.trim()), {});
+
+    // 3. Synthetic DB at 80% context + cache drop anomaly
+    const dbPath = path.join(convsDir, 'conv-hook-test.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0)');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB)');
+    const b0 = buildSyntheticGenBlob({
+      inputTokens: 1_000,
+      cacheReadTokens: 19_000, // 95% hit
+      outputTokens: 300,
+      contextUsed: 20_000,
+      contextLimit: 512_000,
+    });
+    const b1 = buildSyntheticGenBlob({
+      inputTokens: 40_000,
+      cacheReadTokens: 2_000, // 4.8% hit -> cache drop anomaly!
+      outputTokens: 500,
+      contextUsed: 409_600, // 80.0% -> warn!
+      contextLimit: 512_000,
+    });
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(0, b0);
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(1, b1);
+    db.close();
+
+    const postInvOut1 = JSON.parse(
+      execFileSync(process.execPath, [hookScript], {
+        input: JSON.stringify({ hookEventName: 'PostInvocation', conversationId: 'conv-hook-test' }),
+        env,
+        encoding: 'utf8',
+      }).trim()
+    );
+    const md = postInvOut1?.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || '';
+    assert.equal(postInvOut1?.injectSteps?.[0]?.systemMessage?.systemMessage, '', 'Alert must use 0-token empty systemMessage');
+    assert.ok(md.includes('80%'), `Expected 80% context warning in user_markdown, got: ${md}`);
+    assert.ok(md.includes('掉缓存'), `Expected cache-drop warning in user_markdown, got: ${md}`);
+
+    // Immediate repeat must be deduplicated to {}
+    const postInvOut2 = JSON.parse(
+      execFileSync(process.execPath, [hookScript], {
+        input: JSON.stringify({ hookEventName: 'PostInvocation', conversationId: 'conv-hook-test' }),
+        env,
+        encoding: 'utf8',
+      }).trim()
+    );
+    assert.deepEqual(postInvOut2, {}, 'Repeat PostInvocation at same context% and turnIdx must deduplicate');
+
+    console.log('[PASS] hook-runner: PostToolUse logging, safe error fallback, 0-token user_markdown alerts & deduplication verified');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 }
 
 function verifyManifestAndHtml() {
@@ -93,15 +330,23 @@ function verifyManifestAndHtml() {
     assert.ok(allowedPluginKeys.has(key), `Unexpected plugin.json top-level field: ${key}`);
   }
   assert.equal(manifest.name, 'token-pulse');
-  assert.equal(manifest.version, '1.1.0');
+  assert.equal(manifest.version, '1.2.0');
   assert.ok(fs.existsSync(path.join(DEPLOY_DIR, manifest.logo)), 'logo.svg must exist');
   assert.ok(fs.existsSync(path.join(DEPLOY_DIR, 'skills/telemetry/SKILL.md')), 'SKILL.md must exist');
   assert.ok(fs.existsSync(path.join(DEPLOY_DIR, 'mcp_config.json')), 'mcp_config.json must exist');
+  assert.ok(fs.existsSync(path.join(DEPLOY_DIR, 'hooks.json')), 'hooks.json must exist');
+  assert.ok(fs.existsSync(path.join(DEPLOY_DIR, 'scripts/sync-store.mjs')), 'sync-store.mjs must exist');
+  assert.ok(fs.existsSync(path.join(DEPLOY_DIR, 'scripts/hook-runner.mjs')), 'hook-runner.mjs must exist');
+
+  const hooksCfg = JSON.parse(fs.readFileSync(path.join(DEPLOY_DIR, 'hooks.json'), 'utf8'));
+  const hookGroup = hooksCfg['token-pulse-telemetry'];
+  assert.ok(hookGroup && Array.isArray(hookGroup.PostInvocation) && Array.isArray(hookGroup.PostToolUse), 'hooks.json must declare PostInvocation and PostToolUse');
 
   const html = fs.readFileSync(path.join(DEPLOY_DIR, 'ui/dashboard.html'), 'utf8');
   const htmlBytes = Buffer.byteLength(html, 'utf8');
   assert.ok(htmlBytes > 1024 && htmlBytes < MAX_HTML_BYTES, `Invalid HTML byte size: ${htmlBytes}`);
   assert.ok(html.includes('<meta name="color-scheme" content="light dark"'), 'Missing color-scheme meta');
+  assert.equal(html.includes('id="tab-search"') || html.includes('id="panel-search"'), false, 'Search tab/panel must be removed');
 
   // BUG-001 Regression Guard: Never use hidden="until-found" or grid-area: 1 / 1 panel stacking
   // because content-visibility: hidden creates a stacking context that intercepts clicks over the active panel!
@@ -133,6 +378,9 @@ function verifyManifestAndHtml() {
     'Must not hardcode white background colors'
   );
   assert.equal(/transition[^;]*scrollbar-color/i.test(css), false, 'Must not transition scrollbar-color');
+  assert.ok(css.includes('scrollbar-color:'), 'Heatmap scroll container must configure scrollbar-color');
+  assert.ok(css.includes('repeat(5, 10px) 14px 10px'), 'Heatmap grid must widen Friday-Saturday gap');
+  assert.ok(css.includes('.hm-cell.hm-sat') && css.includes('.hm-cell.hm-pad'), 'Heatmap CSS must include Saturday alignment and out-of-year blank padding styles');
   assert.ok(css.includes('forced-colors: active'), 'Must support Windows High Contrast forced-colors');
 
   // Guard against single-line ellipsis truncation on numeric/telemetry summaries
@@ -182,12 +430,14 @@ function createMiniDom(bodyHtml) {
   }
 
   class MiniEvent {
-    constructor(type, { bubbles = true, target = null, key = '' } = {}) {
+    constructor(type, { bubbles = true, target = null, key = '', isComposing = false, keyCode = 0 } = {}) {
       this.type = type;
       this.bubbles = bubbles;
       this.target = target;
       this.currentTarget = null;
       this.key = key;
+      this.isComposing = isComposing;
+      this.keyCode = keyCode;
       this.defaultPrevented = false;
     }
     preventDefault() {
@@ -206,6 +456,7 @@ function createMiniDom(bodyHtml) {
       this._text = '';
       this._value = undefined;
       this.disabled = false;
+      this.scrollLeft = 0;
       const self = this;
       this.style = {
         colorScheme: '',
@@ -282,6 +533,22 @@ function createMiniDom(bodyHtml) {
       this.setAttribute('title', String(v));
     }
 
+    get scrollWidth() {
+      if (this.id === 'heatmap-scroll') {
+        const panel = this.closest('[role="tabpanel"]');
+        return panel && panel.hidden ? 0 : 660;
+      }
+      return 0;
+    }
+
+    get clientWidth() {
+      if (this.id === 'heatmap-scroll') {
+        const panel = this.closest('[role="tabpanel"]');
+        return panel && panel.hidden ? 0 : 320;
+      }
+      return 520;
+    }
+
     get value() {
       if (this._value !== undefined) return this._value;
       if (this.tagName === 'SELECT') {
@@ -335,6 +602,9 @@ function createMiniDom(bodyHtml) {
     scrollIntoView() {}
     focus() {
       this.ownerDocument.activeElement = this;
+    }
+    requestSubmit() {
+      this.dispatchEvent(new MiniEvent('submit', { bubbles: true, target: this }));
     }
     getBoundingClientRect() {
       return { width: 520, height: 640, top: 0, left: 0, right: 520, bottom: 640 };
@@ -671,18 +941,29 @@ async function verifyMcpServerAndUiInteractions() {
       ['aux_pane', 'global']
     );
 
-    for (const appOnlyName of ['telemetry_snapshot', 'telemetry_analytics', 'telemetry_diagnostics']) {
+    for (const appOnlyName of [
+      'telemetry_snapshot',
+      'telemetry_audit',
+      'telemetry_analytics',
+      'telemetry_sync',
+      'telemetry_diagnostics',
+    ]) {
       const t = toolMap.get(appOnlyName);
       assert.ok(t, `${appOnlyName} missing`);
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${appOnlyName} must be app-only`);
     }
+    assert.equal(toolMap.has('telemetry_search'), false, 'telemetry_search must be removed');
 
     const toolCalls = [
       ['open_telemetry_panel', {}],
       ['open_telemetry_panel', { tab: 'context' }],
+      ['open_telemetry_panel', { tab: 'audit' }],
       ['open_telemetry_panel', { tab: 'trends' }],
       ['telemetry_snapshot', { surface: 'all' }],
-      ['telemetry_analytics', { surface: 'all', days: 7, family: 'all' }],
+      ['telemetry_audit', { surface: 'all', onlyAnomalies: false }],
+      ['telemetry_analytics', { surface: 'all', period: 'week', family: 'all' }],
+      ['telemetry_analytics', { surface: 'all', period: 'month', family: 'all' }],
+      ['telemetry_sync', { action: 'status' }],
       ['telemetry_diagnostics', {}],
     ];
 
@@ -693,15 +974,15 @@ async function verifyMcpServerAndUiInteractions() {
       if (name === 'open_telemetry_panel' && args.tab === 'context') {
         assert.equal(callRes.result.structuredContent?.initialTab, 'live');
       }
-      if (name === 'open_telemetry_panel' && args.tab === 'trends') {
-        assert.equal(callRes.result.structuredContent?.initialTab, 'trends');
+      if (name === 'open_telemetry_panel' && ['audit', 'trends'].includes(args.tab)) {
+        assert.equal(callRes.result.structuredContent?.initialTab, args.tab);
       }
       const bytes = Buffer.byteLength(JSON.stringify(callRes.result), 'utf8');
       assert.ok(bytes < MAX_TOOL_RESULT_BYTES, `${name} result exceeds 1 MiB: ${bytes}`);
       assertNoCostFields(callRes.result, `tool ${name}`);
     }
 
-    console.log('[PASS] stdio MCP server: handshake, resources, entrypoints, visibility, and 4 tools verified (<1 MiB)');
+    console.log('[PASS] stdio MCP server: handshake, resources, entrypoints, visibility, and all 6 tools verified (<1 MiB)');
 
     // --- Interactive Runtime Verification of Bundled UI ---
     const bodyMatch = fullHtml.match(/<body>([\s\S]*?)<script>/i);
@@ -711,6 +992,7 @@ async function verifyMcpServerAndUiInteractions() {
     const { doc, MiniElement, MiniDetailsElement, MiniEvent } = createMiniDom(bodyMatch[1]);
     const windowListeners = [];
     const sentMessages = [];
+    const auxPaneRequests = [];
     const toolCallLog = [];
 
     const win = {
@@ -733,7 +1015,12 @@ async function verifyMcpServerAndUiInteractions() {
         return t;
       },
       clearInterval,
-      navigator: { userAgent: 'AntigravityTest/1.1' },
+      navigator: {
+        userAgent: 'AntigravityTest/1.2',
+        clipboard: {
+          async writeText() {},
+        },
+      },
       URL,
       URLSearchParams,
       TextEncoder,
@@ -771,8 +1058,12 @@ async function verifyMcpServerAndUiInteractions() {
                 id: payload.id,
                 result: {
                   protocolVersion: payload.params?.protocolVersion || '2025-11-21',
-                  hostInfo: { name: 'Antigravity', version: '2.34.0' },
-                  hostCapabilities: { serverTools: {}, message: { text: {} } },
+                  hostInfo: { name: 'Antigravity', version: '2.35.0' },
+                  hostCapabilities: {
+                    serverTools: {},
+                    message: { text: {} },
+                    updateModelContext: { text: {} },
+                  },
                   hostContext: { theme: 'dark', styles: { variables: {} } },
                 },
               });
@@ -781,8 +1072,11 @@ async function verifyMcpServerAndUiInteractions() {
 
             if (payload.method === 'tools/call') {
               toolCallLog.push({ name: payload.params?.name, arguments: { ...payload.params?.arguments } });
-              // Slight delay on 14d call to test concurrent 14d -> 30d click race!
-              if (payload.params?.name === 'telemetry_analytics' && payload.params?.arguments?.days === 14 && toolCallLog.filter((c) => c.arguments?.days === 14).length === 1) {
+              if (
+                payload.params?.name === 'telemetry_analytics' &&
+                payload.params?.arguments?.period === 'month' &&
+                toolCallLog.filter((c) => c.arguments?.period === 'month').length === 1
+              ) {
                 await new Promise((r) => setTimeout(r, 40));
               }
               const srvRes = await rpc('tools/call', payload.params);
@@ -796,6 +1090,16 @@ async function verifyMcpServerAndUiInteractions() {
 
             if (payload.method === 'ui/message') {
               sentMessages.push(payload.params);
+              replyToApp({
+                jsonrpc: '2.0',
+                id: payload.id,
+                result: { isError: false },
+              });
+              return;
+            }
+
+            if (payload.method === 'com.google.antigravity/toggle-aux-pane') {
+              auxPaneRequests.push(payload.params);
               replyToApp({
                 jsonrpc: '2.0',
                 id: payload.id,
@@ -860,34 +1164,35 @@ async function verifyMcpServerAndUiInteractions() {
     doc.getElementById('btn-privacy').click();
     assert.equal(doc.getElementById('btn-privacy').getAttribute('aria-pressed'), 'false');
 
-    // 5. Switch to Trends tab & test ALL circled buttons (`7/14/30天` + `按模型/按项目/按会话` + concurrent clicks!)
+    // 5. Switch to Trends tab & test period switch (`本周 / 本月`), drill-downs, concurrent clicks, and calendar-year heatmap
     doc.getElementById('tab-trends').click();
     await flushUi(100);
     assert.equal(panelTrends.hidden, false, '#panel-trends must be visible');
     assert.equal(panelLive.hidden, true, '#panel-live must be hidden without until-found overlay');
-    assert.ok(doc.getElementById('body-trends').textContent.includes('近 7 天消耗趋势'), '7d trends must render');
+    assert.ok(doc.getElementById('body-trends').textContent.includes('本周消耗趋势'), 'Weekly trends must render initially');
+    assert.equal(doc.querySelector('button[data-days]'), null, '7/14/30d buttons must be replaced with 本周/本月');
 
-    // Rapid back-to-back click race test: click 14天 then immediately click 30天 before 14天 finishes!
-    const btn14 = doc.querySelector('button[data-days="14"]');
-    const btn30 = doc.querySelector('button[data-days="30"]');
-    assert.ok(btn14 && btn30, 'Expected 14天 and 30天 buttons');
-    btn14.click();
-    doc.querySelector('button[data-days="30"]').click();
+    // Rapid back-to-back click race test: click 本月 then immediately click 本周 before 本月 finishes!
+    const btnMonth = doc.querySelector('button[data-period="month"]');
+    const btnWeek = doc.querySelector('button[data-period="week"]');
+    assert.ok(btnMonth && btnWeek, 'Expected 本周 and 本月 buttons');
+    btnMonth.click();
+    doc.querySelector('button[data-period="week"]').click();
     await flushUi(140);
     assert.equal(
-      doc.querySelector('button[data-days="30"]').getAttribute('aria-pressed'),
+      doc.querySelector('button[data-period="week"]').getAttribute('aria-pressed'),
       'true',
-      '30天 button must stay active after concurrent 14d -> 30d click'
+      '本周 button must stay active after concurrent month -> week click'
     );
     assert.ok(
-      doc.getElementById('body-trends').textContent.includes('近 30 天消耗趋势'),
-      `Expected 近 30 天消耗趋势 after concurrent click, got: ${doc.getElementById('body-trends').textContent.slice(0, 80)}`
+      doc.getElementById('body-trends').textContent.includes('本周消耗趋势'),
+      `Expected 本周消耗趋势 after concurrent click, got: ${doc.getElementById('body-trends').textContent.slice(0, 80)}`
     );
 
-    // Click 14天 normally
-    doc.querySelector('button[data-days="14"]').click();
+    // Click 本月 normally
+    doc.querySelector('button[data-period="month"]').click();
     await flushUi(100);
-    assert.ok(doc.getElementById('body-trends').textContent.includes('近 14 天消耗趋势'), '14天 button click must render 14d chart');
+    assert.ok(doc.getElementById('body-trends').textContent.includes('本月消耗趋势'), '本月 button click must render monthly chart');
 
     // Family filter button click & toggle back
     doc.querySelector('button[data-family="gemini4"]').click();
@@ -939,13 +1244,88 @@ async function verifyMcpServerAndUiInteractions() {
     doc.querySelector('button[data-surface="desktop"]').click();
     await flushUi(100);
     assert.equal(doc.querySelector('button[data-surface="desktop"]').getAttribute('aria-pressed'), 'true');
+    doc.querySelector('button[data-surface="all"]').click();
+    await flushUi(100);
+
+    // Calendar-year heatmap, padding/Saturday structure, BUG-003 zero-snap-back & daily 24h linkage
+    const currentYear = new Date().getFullYear();
+    const todayD = new Date();
+    const todayKeyStr = `${todayD.getFullYear()}-${String(todayD.getMonth() + 1).padStart(2, '0')}-${String(todayD.getDate()).padStart(2, '0')}`;
+    assert.ok(doc.getElementById('body-trends').textContent.includes(`${currentYear} 年活跃热力图`), 'Calendar-year heatmap must render');
+    assert.ok(doc.getElementById('body-trends').textContent.includes('OneDrive'), 'OneDrive sync card must render');
+    assert.ok(doc.querySelectorAll('#heatmap-grid span.hm-pad').length === (new Date(currentYear, 0, 1).getDay() + 6) % 7 + ((7 - ((((new Date(currentYear, 0, 1).getDay() + 6) % 7) + (((currentYear % 4 === 0 && currentYear % 100 !== 0) || currentYear % 400 === 0) ? 366 : 365)) % 7)) % 7), 'Out-of-year blank padding spans must match Monday-first calendar alignment');
+    assert.ok(doc.querySelectorAll('#heatmap-grid .hm-sat').length >= 52, 'Saturday cells must carry .hm-sat for wider Fri-Sat gap');
+
+    const scrollEl = doc.getElementById('heatmap-scroll');
+    assert.ok(scrollEl, 'Expected #heatmap-scroll');
+    assert.ok(scrollEl.scrollLeft > 0 || new Date().getMonth() === 0, 'Initial Trends view should scroll heatmap near today');
+    assert.ok(
+      doc.getElementById('hourly-section').textContent.includes(`24 小时活跃分布 · ${todayKeyStr}（今天）`),
+      '24h distribution must default to today with explicit date'
+    );
+
+    // BUG-003 regression: scroll horizontally, click a non-today cell -> container & scrollLeft stay put, 24h updates!
+    scrollEl.scrollLeft = 210;
+    scrollEl.dispatchEvent(new MiniEvent('scroll', { bubbles: false, target: scrollEl }));
+    const dayBtns = doc.querySelectorAll('#heatmap-grid button[data-heat-day]');
+    const nonTodayBtn = dayBtns.find((b) => !b.classList.contains('is-today'));
+    assert.ok(nonTodayBtn, 'Expected a selectable past day cell in heatmap');
+    const pickedDay = nonTodayBtn.dataset.heatDay;
+    nonTodayBtn.click();
+
+    assert.equal(doc.getElementById('heatmap-scroll'), scrollEl, 'BUG-003: clicking heatmap day must NOT rebuild #heatmap-scroll');
+    assert.equal(scrollEl.scrollLeft, 210, 'BUG-003: horizontal scrollLeft must remain 210 after day selection');
+    assert.ok(nonTodayBtn.classList.contains('selected') && nonTodayBtn.getAttribute('aria-pressed') === 'true', 'Clicked day cell must show selected state');
+    assert.ok(doc.getElementById('heatmap-readout').textContent.includes(pickedDay), 'Readout must reflect clicked date');
+    assert.ok(
+      doc.getElementById('hourly-section').textContent.includes(`24 小时活跃分布 · ${pickedDay}`) &&
+        !doc.getElementById('hourly-section').textContent.includes('（今天）'),
+      `24h section must switch cleanly to clicked date ${pickedDay}`
+    );
+
+    const backTodayBtn = doc.getElementById('btn-heat-today');
+    assert.ok(backTodayBtn, 'Expected 回到今天 button when non-today cell is selected');
+    backTodayBtn.click();
+    assert.ok(
+      doc.getElementById('hourly-section').textContent.includes(`24 小时活跃分布 · ${todayKeyStr}（今天）`),
+      'Clicking 回到今天 must restore today 24h view'
+    );
+
+    // Full re-render scroll retention check (drill switch triggers renderTrends())
+    const liveScrollEl = doc.getElementById('heatmap-scroll');
+    liveScrollEl.scrollLeft = 180;
+    liveScrollEl.dispatchEvent(new MiniEvent('scroll', { bubbles: false, target: liveScrollEl }));
+    doc.querySelector('button[data-drill="project"]').click();
+    assert.equal(doc.getElementById('heatmap-scroll').scrollLeft, 180, 'ScrollLeft must survive full renderTrends() re-render');
+
+    // 6. Switch to Audit tab & verify request/anomaly + error/tool sub-tabs
+    const panelAudit = doc.getElementById('panel-audit');
+    assert.equal(doc.getElementById('tab-search'), null, '#tab-search must be removed');
+    assert.equal(doc.getElementById('panel-search'), null, '#panel-search must be removed');
+    doc.getElementById('tab-audit').click();
+    await flushUi(120);
+    assert.equal(panelAudit.hidden, false, '#panel-audit must be visible');
+    assert.equal(panelTrends.hidden, true, '#panel-trends must be hidden');
+    assert.ok(doc.getElementById('body-audit').textContent.includes('请求明细与掉缓存审计'), 'Audit requests must render');
+    doc.getElementById('btn-only-anomalies').click();
+    await flushUi(100);
+    assert.equal(doc.getElementById('btn-only-anomalies').getAttribute('aria-pressed'), 'true');
+    doc.querySelector('button[data-audit-sub="errors"]').click();
+    assert.ok(doc.getElementById('body-audit').textContent.includes('工具调用频次与耗时'), 'Audit errors & tools must render');
+    const previewBtn = doc.querySelector('#body-audit button[data-preview-path]');
+    if (previewBtn) {
+      previewBtn.click();
+      await flushUi(60);
+      assert.equal(auxPaneRequests.length, 1, 'Clicking 预览文件 must invoke toggle-aux-pane');
+      assert.ok(auxPaneRequests[0].uri.startsWith('file:///'), 'toggle-aux-pane URI must start with file:///');
+    }
 
     doc.getElementById('tab-live').click();
     assert.equal(panelLive.hidden, false);
-    assert.equal(panelTrends.hidden, true);
+    assert.equal(panelAudit.hidden, true);
 
     assert.equal(stderrOut.trim(), '', `Unexpected stderr from MCP server: ${stderrOut}`);
-    console.log('[PASS] interactive UI runtime: all buttons (7/14/30d, model/project/session drill, family, bars, /compact notice, disclosures, concurrent races) verified end-to-end');
+    console.log('[PASS] interactive UI runtime: 3 tabs (live, audit, trends+heatmap+sync), concurrent races & disclosures verified end-to-end');
   } finally {
     intervals.forEach((t) => clearInterval(t));
     rl.close();
@@ -956,6 +1336,8 @@ async function verifyMcpServerAndUiInteractions() {
 
 async function main() {
   await verifySqliteReader();
+  await verifySyncStore();
+  verifyHookRunner();
   verifyManifestAndHtml();
   await verifyMcpServerAndUiInteractions();
   console.log('ALL VERIFICATION CHECKS PASSED');

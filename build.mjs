@@ -45,10 +45,13 @@ async function build() {
   const filesToCopy = [
     'plugin.json',
     'mcp_config.json',
+    'hooks.json',
     'assets/logo.svg',
     'skills/telemetry/SKILL.md',
     'scripts/server.mjs',
     'scripts/sqlite-reader.mjs',
+    'scripts/sync-store.mjs',
+    'scripts/hook-runner.mjs',
   ];
 
   for (const rel of filesToCopy) {

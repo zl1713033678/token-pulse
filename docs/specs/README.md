@@ -11,3 +11,4 @@
 | 编号 | 特性文档 | 核心目标摘要 | 提出日期 | 当前状态 | 完成时间戳 | 关联代码/备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SPEC-001` | [`SPEC-001-dual-view-and-quota-ledger.md`](./SPEC-001-dual-view-and-quota-ledger.md) | 零重叠双视图（实时/趋势）、上下文直出、实时 `tok/s` 状态条与 5h/本周分池额度回血台账 | `2026-11-26` | `COMPLETED` | `2026-11-26 01:05:00+08:00` | `v1.1.0` |
+| `SPEC-002` | [`SPEC-002-v1.2-audit-search-sync-hooks.md`](./SPEC-002-v1.2-audit-search-sync-hooks.md) | 速度曲线、掉缓存与报错审计、本周/本月趋势、自然年热力图与每日24h分布、OneDrive同步与Hooks | `2026-12-01` | `COMPLETED` | `2026-12-01 22:25:00+08:00` | `v1.2.0` |

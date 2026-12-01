@@ -927,6 +927,11 @@ body {
   overflow: hidden;
 }
 
+.bar-col.future {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .bar-col.selected .bar-stack {
   outline: 1.5px solid var(--accent);
   outline-offset: 2px;
@@ -941,6 +946,11 @@ body {
   font-size: 10px;
   color: var(--fg-muted);
   white-space: nowrap;
+}
+
+.bar-label.today {
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .legend-row {
@@ -1148,4 +1158,294 @@ details.diag-box[open] summary {
   .compact-notice.danger {
     border-color: Highlight;
   }
+
+  .hm-cell[data-lvl='0'] {
+    border: 1px solid CanvasText;
+  }
+
+  .hm-cell.hm-pad {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    opacity: 0.45;
+  }
+
+  .hm-cell.hm-future {
+    background: Canvas;
+    border: 1px dashed CanvasText;
+    opacity: 0.45;
+  }
+
+  .hm-cell[data-lvl]:not([data-lvl='0']) {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .hm-cell.selected {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .mini-btn {
+    border: 1px solid CanvasText;
+  }
 }
+
+/* v1.2 Extensions: Speed Sparkline, Audit, Calendar-Year Heatmap, 24h Bars & OneDrive */
+
+.spark-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.spark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.spark-svg {
+  width: 100%;
+  height: 36px;
+  display: block;
+}
+
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.spark-area {
+  fill: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+.anomaly-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--danger) 14%, transparent);
+  color: var(--danger);
+  border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.mini-btn.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in oklab, var(--accent) 36%, transparent);
+}
+
+/* Calendar-Year Heatmap (Monday-first, wider Fri-Sat gap) */
+.heatmap-scroll {
+  --scrollbar-thumb: color-mix(in oklab, var(--fg) 46%, transparent);
+  --scrollbar-track: var(--surface-subtle);
+  overflow-x: auto;
+  padding: 3px 3px 5px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .heatmap-scroll {
+    scrollbar-width: auto;
+  }
+
+  .heatmap-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .heatmap-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  .heatmap-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+    border-radius: 999px;
+  }
+}
+
+.heatmap-grid {
+  display: grid;
+  grid-template-rows: repeat(5, 10px) 14px 10px;
+  grid-auto-flow: column;
+  grid-auto-columns: 10px;
+  column-gap: 2px;
+  row-gap: 2px;
+  width: max-content;
+}
+
+.hm-cell {
+  position: relative;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--surface-subtle);
+  cursor: pointer;
+}
+
+.hm-cell.hm-sat {
+  align-self: end;
+}
+
+.hm-cell.hm-pad {
+  background: var(--color-background-primary, Canvas);
+  border: 1px solid color-mix(in oklab, var(--fg) 10%, transparent);
+  cursor: default;
+  pointer-events: none;
+}
+
+.hm-cell.hm-future {
+  background: transparent;
+  border: 1px dashed color-mix(in oklab, var(--fg) 16%, transparent);
+  cursor: default;
+  pointer-events: none;
+}
+
+.hm-cell[data-lvl='1'] { background: color-mix(in oklab, var(--accent) 28%, transparent); }
+.hm-cell[data-lvl='2'] { background: color-mix(in oklab, var(--accent) 50%, transparent); }
+.hm-cell[data-lvl='3'] { background: color-mix(in oklab, var(--accent) 74%, transparent); }
+.hm-cell[data-lvl='4'] { background: var(--accent); }
+
+.hm-cell.is-today:not(.selected) {
+  outline: 1px solid color-mix(in oklab, var(--accent) 68%, var(--fg));
+  outline-offset: 0.5px;
+}
+
+.hm-cell:focus-visible,
+.hm-cell.selected {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 1px var(--bg-page);
+  z-index: 2;
+}
+
+.hm-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-date-em {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--fg-dim);
+}
+
+.hm-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+  background: var(--surface-subtle);
+}
+
+.hm-swatch.l1 { background: color-mix(in oklab, var(--accent) 26%, transparent); }
+.hm-swatch.l2 { background: color-mix(in oklab, var(--accent) 48%, transparent); }
+.hm-swatch.l3 { background: color-mix(in oklab, var(--accent) 72%, transparent); }
+.hm-swatch.l4 { background: var(--accent); }
+
+/* 24-Hour Distribution */
+.hourly-bars {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 2px;
+  align-items: end;
+  height: 44px;
+  padding-top: 4px;
+}
+
+.hourly-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hourly-fill {
+  width: 100%;
+  min-height: 2px;
+  border-radius: 2px 2px 1px 1px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.hourly-fill.empty {
+  background: var(--border-hairline);
+  opacity: 0.45;
+  height: 2px !important;
+}
+
+.hourly-lbl {
+  font-size: 9px;
+  color: var(--fg-dim);
+}
+
+.error-msg-box {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg);
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in oklab, var(--danger) 8%, transparent);
+  border: 1px solid color-mix(in oklab, var(--danger) 24%, transparent);
+  overflow-wrap: anywhere;
+}
+

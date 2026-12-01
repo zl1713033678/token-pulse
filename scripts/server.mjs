@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { getAnalytics, getDiagnostics, getSnapshot } from './sqlite-reader.mjs';
+import {
+  getAnalytics,
+  getAudit,
+  getDiagnostics,
+  getSnapshot,
+  runMultiDeviceSync,
+} from './sqlite-reader.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,7 +17,7 @@ const APP_URI = 'ui://token-pulse/dashboard';
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 const SERVER_INFO = {
   name: 'token-pulse-telemetry',
-  version: '1.1.0',
+  version: '1.2.0',
 };
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
@@ -33,6 +39,7 @@ function formatCompactTokens(n) {
 }
 
 function normalizeInitialTab(rawTab) {
+  if (rawTab === 'audit') return 'audit';
   if (rawTab === 'trends') return 'trends';
   return 'live';
 }
@@ -56,14 +63,14 @@ const TOOLS = [
     name: 'open_telemetry_panel',
     title: 'Token Pulse',
     description:
-      'Open the native Token Pulse telemetry dashboard in the side pane or global view to inspect live Antigravity context breakdown, generation speed (tok/s), cache hit rate, 5h/weekly model-pool consumption & rolloff countdown, and multi-day trends.',
+      'Open the native Token Pulse telemetry dashboard in the side pane or global view to inspect live Antigravity context breakdown, tok/s speed sparkline, cache-drop & error audit, 5h/weekly model-pool consumption, calendar-year heatmap & daily 24h distribution, and OneDrive multi-device sync.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: {
           type: 'string',
-          enum: ['live', 'trends', 'overview', 'context', 'pace'],
-          description: 'Initial view to focus (`live` for real-time context & 5h/weekly quota pools, `trends` for 7d/14d/30d history).',
+          enum: ['live', 'audit', 'trends', 'overview', 'context', 'pace'],
+          description: 'Initial view to focus (`live`, `audit`, or `trends`).',
         },
         surface: {
           type: 'string',
@@ -91,7 +98,7 @@ const TOOLS = [
   {
     name: 'telemetry_snapshot',
     title: 'Fetch live telemetry snapshot',
-    description: 'App-only tool returning current context breakdown, generation speed, 5h/weekly model-pool usage, and rolloff timers.',
+    description: 'App-only tool returning current context breakdown, generation speed series, 5h/weekly model-pool usage, and multi-device sync summary.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -106,13 +113,32 @@ const TOOLS = [
     },
   },
   {
-    name: 'telemetry_analytics',
-    title: 'Fetch multi-day analytics',
-    description: 'App-only tool returning multi-day stacked usage and model/project/session drill-downs.',
+    name: 'telemetry_audit',
+    title: 'Fetch request, cache anomaly & error audit',
+    description: 'App-only tool returning single-request audit rows, cache-drop anomaly highlights, error steps, and tool statistics.',
     inputSchema: {
       type: 'object',
       properties: {
         surface: { type: 'string', enum: ['all', 'desktop', 'cli'] },
+        onlyAnomalies: { type: 'boolean' },
+      },
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
+    name: 'telemetry_analytics',
+    title: 'Fetch weekly/monthly analytics & calendar-year heatmap',
+    description:
+      'App-only tool returning weekly/monthly stacked usage, Monday-first calendar-year heatmap, per-day 24h distribution, OneDrive sync summary, and drill-downs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        surface: { type: 'string', enum: ['all', 'desktop', 'cli'] },
+        period: { type: 'string', enum: ['week', 'month'] },
         days: { type: 'number', enum: [7, 14, 30] },
         family: { type: 'string', enum: ['all', 'gemini4', 'flash', 'claude', 'other'] },
       },
@@ -124,9 +150,26 @@ const TOOLS = [
     },
   },
   {
+    name: 'telemetry_sync',
+    title: 'Manage multi-device OneDrive metrics sync',
+    description: 'App-only tool managing pure numeric daily metrics sync via OneDrive or custom folder.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'sync', 'enable', 'disable', 'set_dir'] },
+        syncDir: { type: 'string' },
+      },
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
     name: 'telemetry_diagnostics',
-    title: 'Fetch local SQLite diagnostics',
-    description: 'App-only tool returning local database discovery and parser health details.',
+    title: 'Fetch local SQLite & Hook diagnostics',
+    description: 'App-only tool returning local database discovery, OneDrive sync, and Hook health details.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -239,16 +282,44 @@ function handleToolsCall(id, params) {
       return;
     }
 
+    if (name === 'telemetry_audit') {
+      const surface = ['all', 'desktop', 'cli'].includes(args.surface) ? args.surface : 'all';
+      const onlyAnomalies = Boolean(args.onlyAnomalies);
+      const audit = getAudit({ surface, onlyAnomalies });
+      sendResult(id, {
+        content: [{ type: 'text', text: `Audit loaded (${audit.recentRequests.length} requests, ${audit.anomalyCount} anomalies).` }],
+        structuredContent: audit,
+      });
+      return;
+    }
+
     if (name === 'telemetry_analytics') {
       const surface = ['all', 'desktop', 'cli'].includes(args.surface) ? args.surface : 'all';
-      const days = [7, 14, 30].includes(Number(args.days)) ? Number(args.days) : 7;
+      const period = ['week', 'month'].includes(args.period)
+        ? args.period
+        : Number(args.days) >= 20
+          ? 'month'
+          : 'week';
       const family = ['all', 'gemini4', 'flash', 'claude', 'other'].includes(args.family)
         ? args.family
         : 'all';
-      const analytics = getAnalytics({ surface, days, family });
+      const analytics = getAnalytics({ surface, period, family });
       sendResult(id, {
-        content: [{ type: 'text', text: `${days}d analytics loaded.` }],
+        content: [{ type: 'text', text: `${period} analytics loaded.` }],
         structuredContent: analytics,
+      });
+      return;
+    }
+
+    if (name === 'telemetry_sync') {
+      const action = ['status', 'sync', 'enable', 'disable', 'set_dir'].includes(args.action)
+        ? args.action
+        : 'status';
+      const syncDir = typeof args.syncDir === 'string' ? args.syncDir : null;
+      const summary = runMultiDeviceSync({ action, syncDir });
+      sendResult(id, {
+        content: [{ type: 'text', text: summary.enabled ? `Synced ${summary.devices.length} device(s).` : 'Multi-device sync disabled.' }],
+        structuredContent: summary,
       });
       return;
     }

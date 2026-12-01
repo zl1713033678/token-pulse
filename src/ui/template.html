@@ -14,6 +14,7 @@
     <header class="top-bar">
       <div class="segmented-tabs" role="tablist" aria-label="Token Pulse 视图">
         <button type="button" role="tab" id="tab-live" aria-selected="true" tabindex="0" data-tab="live">实时</button>
+        <button type="button" role="tab" id="tab-audit" aria-selected="false" tabindex="-1" data-tab="audit">审计</button>
         <button type="button" role="tab" id="tab-trends" aria-selected="false" tabindex="-1" data-tab="trends">趋势</button>
       </div>
 
@@ -49,6 +50,9 @@
     <main class="panels-root">
       <div role="tabpanel" id="panel-live" aria-labelledby="tab-live">
         <div id="body-live" class="panel-body"></div>
+      </div>
+      <div role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" hidden>
+        <div id="body-audit" class="panel-body"></div>
       </div>
       <div role="tabpanel" id="panel-trends" aria-labelledby="tab-trends" hidden>
         <div id="body-trends" class="panel-body"></div>

@@ -2,6 +2,12 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  resolvePluginDataDir,
+  resolveSyncDir,
+  syncLocalMetrics,
+  updateSyncConfig,
+} from './sync-store.mjs';
 
 /**
  * In-memory cache of parsed conversation databases keyed by absolute file path.
@@ -219,29 +225,97 @@ function parseGenMetadataBlob(blob) {
 }
 
 /**
- * Extract step creation unix timestamp (ms) and request ID from `steps.metadata`.
+ * Extract an absolute file path from JSON tool arguments when present.
+ */
+function extractFilePathFromArgs(argsRaw) {
+  if (!argsRaw || typeof argsRaw !== 'string') return '';
+  try {
+    const obj = JSON.parse(argsRaw);
+    for (const key of ['Path', 'TargetFile', 'AbsolutePath', 'ScriptPath', 'filePath']) {
+      const val = obj?.[key];
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+    }
+  } catch {
+    const match = argsRaw.match(/"(?:Path|TargetFile|AbsolutePath|ScriptPath)"\s*:\s*"([^"]+)"/);
+    if (match?.[1]) {
+      return match[1].replace(/\\\\/g, '\\');
+    }
+  }
+  return '';
+}
+
+function decodeTimestampSec(buf, start, end) {
+  let sec = 0;
+  let nanos = 0;
+  visitProtobufFields(buf, start, end, (tFn, tWt, tVal) => {
+    if (tWt !== 0) return;
+    if (tFn === 1) sec = Number(tVal);
+    else if (tFn === 2) nanos = Number(tVal);
+  });
+  return sec > 1_000_000_000 ? sec + nanos / 1e9 : 0;
+}
+
+/**
+ * Extract step timestamp, request ID, tool name, file path, and execution duration from `steps.metadata`.
  */
 function parseStepMetadataBlob(blob) {
   const buf = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
   let timestampMs = 0;
   let requestId = '';
+  let toolName = '';
+  let filePath = '';
+  let startSec = 0;
+  let endSec = 0;
+
   visitProtobufFields(buf, 0, buf.length, (fn, wt, _val, s, e) => {
     if (fn === 1 && wt === 2) {
-      let sec = 0;
-      let nanos = 0;
-      visitProtobufFields(buf, s, e, (tFn, tWt, tVal) => {
-        if (tWt !== 0) return;
-        if (tFn === 1) sec = Number(tVal);
-        else if (tFn === 2) nanos = Number(tVal);
+      const tsSec = decodeTimestampSec(buf, s, e);
+      if (tsSec > 0) timestampMs = Math.round(tsSec * 1000);
+    } else if (fn === 4 && wt === 2) {
+      let argsJson = '';
+      visitProtobufFields(buf, s, e, (tFn, tWt, _tVal, ts, te) => {
+        if (tWt !== 2) return;
+        if (tFn === 2) toolName = decodeUtf8(buf, ts, te);
+        else if (tFn === 3) argsJson = decodeUtf8(buf, ts, te);
       });
-      if (sec > 1_000_000_000) {
-        timestampMs = sec * 1000 + Math.round(nanos / 1e6);
-      }
+      if (argsJson) filePath = extractFilePathFromArgs(argsJson);
+    } else if (fn === 7 && wt === 2) {
+      startSec = decodeTimestampSec(buf, s, e);
+    } else if (fn === 8 && wt === 2) {
+      endSec = decodeTimestampSec(buf, s, e);
     } else if (fn === 12 && wt === 2) {
       requestId = decodeUtf8(buf, s, e);
     }
   });
-  return { timestampMs, requestId };
+
+  const durationSec =
+    startSec > 0 && endSec >= startSec && endSec - startSec <= 3600
+      ? Math.round((endSec - startSec) * 100) / 100
+      : 0;
+  return { timestampMs, requestId, toolName, filePath, durationSec };
+}
+
+/**
+ * Decode error details text from `steps.error_details`.
+ */
+function parseErrorDetailsBlob(blob) {
+  if (!blob || blob.length === 0) return '';
+  const buf = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+  let shortMsg = '';
+  let longMsg = '';
+  try {
+    visitProtobufFields(buf, 0, buf.length, (fn, wt, _val, s, e) => {
+      if (wt !== 2) return;
+      if (fn === 2) shortMsg = decodeUtf8(buf, s, e);
+      else if (fn === 3) longMsg = decodeUtf8(buf, s, e);
+    });
+  } catch {
+    return '';
+  }
+  const msg = (longMsg || shortMsg).replace(/\s+/g, ' ').trim();
+  return msg.slice(0, 240);
 }
 
 function formatSlugLabel(slug) {
@@ -291,26 +365,31 @@ function parseSqlTimestampMs(raw) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function extractProjectName(workspaceUrisRaw, projectId) {
-  if (workspaceUrisRaw) {
-    try {
-      const parsed = JSON.parse(workspaceUrisRaw);
-      const first = Array.isArray(parsed) ? parsed[0] : null;
-      if (typeof first === 'string' && first.length > 0) {
-        let decoded = first;
-        try {
-          decoded = decodeURIComponent(first);
-        } catch {
-          // Keep raw URI if percent-encoding is partial
-        }
-        const cleaned = decoded.replace(/^file:\/+/i, '').replace(/\/+$/, '');
-        const base = path.basename(cleaned);
-        if (base) return base;
-        return cleaned;
+function extractWorkspacePath(workspaceUrisRaw) {
+  if (!workspaceUrisRaw) return '';
+  try {
+    const parsed = JSON.parse(workspaceUrisRaw);
+    const first = Array.isArray(parsed) ? parsed[0] : null;
+    if (typeof first === 'string' && first.length > 0) {
+      let decoded = first;
+      try {
+        decoded = decodeURIComponent(first);
+      } catch {
+        // Keep raw URI if percent-encoding is partial
       }
-    } catch {
-      // Fallback below
+      return decoded.replace(/^file:\/+/i, '').replace(/\/+$/, '');
     }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function extractProjectName(workspaceUrisRaw, projectId) {
+  const cleaned = extractWorkspacePath(workspaceUrisRaw);
+  if (cleaned) {
+    const base = path.basename(cleaned);
+    return base || cleaned;
   }
   if (projectId) return `Project ${projectId.slice(0, 8)}`;
   return 'Outside of Project';
@@ -370,6 +449,7 @@ function loadSummariesMap(geminiDir) {
             agentName: row.agent_name || prev?.agentName || '',
             lastModifiedMs: modMs || prev?.lastModifiedMs || 0,
             project: extractProjectName(row.workspace_uris, row.project_id),
+            workspacePath: extractWorkspacePath(row.workspace_uris),
             workspaceRaw: row.workspace_uris || '',
             status: row.status || '',
             surface,
@@ -430,31 +510,56 @@ function parseConversationDb(dbPath, forcedSurface, summary) {
 
     const stepTimeByIdx = new Map();
     const stepTimeByReqId = new Map();
+    const errorSteps = [];
+    const toolCalls = [];
     let dbStepCount = 0;
     const hasSteps = db
       .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'")
       .get();
     if (hasSteps) {
-      const stepRows = db.prepare('SELECT idx, metadata FROM steps').all();
+      const stepRows = db.prepare('SELECT idx, step_type, status, metadata, error_details FROM steps').all();
       dbStepCount = stepRows.length;
       for (const sRow of stepRows) {
-        if (!sRow.metadata) continue;
-        try {
-          const parsedStep = parseStepMetadataBlob(sRow.metadata);
-          if (parsedStep.timestampMs > 0) {
-            stepTimeByIdx.set(Number(sRow.idx), parsedStep.timestampMs);
-            if (parsedStep.requestId) {
-              stepTimeByReqId.set(parsedStep.requestId, parsedStep.timestampMs);
+        let parsedStep = { timestampMs: 0, requestId: '', toolName: '', filePath: '', durationSec: 0 };
+        if (sRow.metadata) {
+          try {
+            parsedStep = parseStepMetadataBlob(sRow.metadata);
+            if (parsedStep.timestampMs > 0) {
+              stepTimeByIdx.set(Number(sRow.idx), parsedStep.timestampMs);
+              if (parsedStep.requestId) {
+                stepTimeByReqId.set(parsedStep.requestId, parsedStep.timestampMs);
+              }
             }
+          } catch {
+            // Skip malformed individual step row
           }
-        } catch {
-          // Skip malformed individual step row
+        }
+        const errMsg = sRow.error_details ? parseErrorDetailsBlob(sRow.error_details) : '';
+        const isErr = Boolean(errMsg) || Number(sRow.status) === 7;
+        if (parsedStep.toolName) {
+          toolCalls.push({
+            toolName: parsedStep.toolName,
+            durationSec: parsedStep.durationSec,
+            ok: !isErr,
+            timestampMs: parsedStep.timestampMs || summary?.lastModifiedMs || stat.mtimeMs,
+          });
+        }
+        if (isErr && errMsg) {
+          errorSteps.push({
+            idx: Number(sRow.idx),
+            stepType: Number(sRow.step_type) || 0,
+            toolName: parsedStep.toolName || `step#${sRow.step_type}`,
+            filePath: parsedStep.filePath || '',
+            errorMessage: errMsg,
+            timestampMs: parsedStep.timestampMs || summary?.lastModifiedMs || stat.mtimeMs,
+          });
         }
       }
     }
 
     const genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
     const turns = [];
+    let prevTurn = null;
     for (const gRow of genRows) {
       if (!gRow.data || gRow.data.length === 0) continue;
       const g = parseGenMetadataBlob(gRow.data);
@@ -474,8 +579,31 @@ function parseConversationDb(dbPath, forcedSurface, summary) {
       const totalTokens =
         g.inputTokens + g.cacheReadTokens + g.cacheWriteTokens + g.outputTokens;
       const tps = computeTurnTps(g.outputTokens, g.streamSec, g.latencySec);
+      const cacheHitRate = computeCacheHitRate(g.inputTokens, g.cacheReadTokens);
 
-      turns.push({
+      let cacheAnomaly = false;
+      let cacheAnomalyReason = '';
+      if (prevTurn) {
+        const deltaMs = ts - prevTurn.timestampMs;
+        if (
+          prevTurn.cacheHitRate >= 60 &&
+          prevTurn.contextUsed >= 15_000 &&
+          deltaMs >= 0 &&
+          deltaMs <= 180_000 &&
+          cacheHitRate <= prevTurn.cacheHitRate - 40 &&
+          cacheHitRate < 40
+        ) {
+          cacheAnomaly = true;
+          cacheAnomalyReason =
+            modelLabel !== prevTurn.modelLabel
+              ? '模型切换'
+              : g.contextUsed < prevTurn.contextUsed * 0.7
+                ? '上下文压缩/重置'
+                : '短间隔缓存失效';
+        }
+      }
+
+      const turnObj = {
         idx: Number(gRow.idx),
         timestampMs: ts,
         modelLabel,
@@ -484,6 +612,9 @@ function parseConversationDb(dbPath, forcedSurface, summary) {
         inputTokens: g.inputTokens,
         cacheReadTokens: g.cacheReadTokens,
         cacheWriteTokens: g.cacheWriteTokens,
+        cacheHitRate,
+        cacheAnomaly,
+        cacheAnomalyReason,
         outputTokens: g.outputTokens,
         thinkingTokens: g.thinkingTokens,
         textTokens: g.textTokens,
@@ -495,7 +626,9 @@ function parseConversationDb(dbPath, forcedSurface, summary) {
         ttftSec: g.ttftSec,
         tps,
         requestId: g.requestId,
-      });
+      };
+      turns.push(turnObj);
+      prevTurn = turnObj;
     }
 
     const parsed = {
@@ -504,6 +637,8 @@ function parseConversationDb(dbPath, forcedSurface, summary) {
       mtimeMs: stat.mtimeMs,
       dbStepCount,
       turns,
+      errorSteps,
+      toolCalls,
     };
     dbParseCache.set(dbPath, { mtimeMs: stat.mtimeMs, size: stat.size, parsed });
     return mergeSummaryIntoParsed(parsed, summary, forcedSurface);
@@ -536,6 +671,7 @@ function mergeSummaryIntoParsed(parsed, summary, forcedSurface) {
     surface: forcedSurface || summary?.surface || 'desktop',
     title: summary?.title || `Session ${parsed.id.slice(0, 8)}`,
     project: summary?.project || 'Outside of Project',
+    workspacePath: summary?.workspacePath || '',
     status: summary?.status || 'CASCADE_RUN_STATUS_IDLE',
     stepCount,
     parentId: summary?.parentId || '',
@@ -761,6 +897,59 @@ function buildDailyBuckets(turns, days, nowMs) {
   return buckets;
 }
 
+function buildCalendarRangeBuckets(turns, startDate, bucketCount, todayKey, period) {
+  const buckets = [];
+  const byDay = new Map();
+  const weekdayNames = ['日', '一', '二', '三', '四', '五', '六'];
+
+  for (let i = 0; i < bucketCount; i += 1) {
+    const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
+    const key = localDayKey(d.getTime());
+    const isToday = key === todayKey;
+    const isFuture = key > todayKey;
+    const shortLabel = isToday
+      ? '今'
+      : period === 'week'
+        ? weekdayNames[d.getDay()]
+        : String(d.getDate());
+    const bucket = {
+      dayKey: key,
+      label: shortLabel,
+      dateLabel: `${d.getMonth() + 1}月${d.getDate()}日`,
+      isToday,
+      isFuture,
+      totalTokens: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      turnsCount: 0,
+      families: { gemini4: 0, flash: 0, claude: 0, other: 0 },
+    };
+    buckets.push(bucket);
+    byDay.set(key, bucket);
+  }
+
+  for (const t of turns) {
+    const key = localDayKey(t.timestampMs);
+    const b = byDay.get(key);
+    if (!b || b.isFuture) continue;
+    b.totalTokens += t.totalTokens;
+    b.inputTokens += t.inputTokens;
+    b.cacheReadTokens += t.cacheReadTokens;
+    b.outputTokens += t.outputTokens;
+    b.thinkingTokens += t.thinkingTokens;
+    b.turnsCount += 1;
+    b.families[t.family] = (b.families[t.family] || 0) + t.totalTokens;
+  }
+
+  for (const b of buckets) {
+    b.cacheHitRate = computeCacheHitRate(b.inputTokens, b.cacheReadTokens);
+  }
+
+  return buckets;
+}
+
 /**
  * Compute 5h rolling window rolloff timing from sorted or unsorted window turns.
  */
@@ -946,6 +1135,8 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
           cacheReadTokens: t.cacheReadTokens,
           cacheWriteTokens: t.cacheWriteTokens,
           cacheHitRate: computeCacheHitRate(t.inputTokens, t.cacheReadTokens),
+          cacheAnomaly: Boolean(t.cacheAnomaly),
+          cacheAnomalyReason: t.cacheAnomalyReason || '',
           thinkingTokens: t.thinkingTokens,
           textTokens: t.textTokens,
           outputTokens: t.outputTokens,
@@ -997,6 +1188,9 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
   let todayTtftCount = 0;
   let todayLatencySum = 0;
   let todayLatencyCount = 0;
+  let todayOutTokens = 0;
+  let todayStreamSec = 0;
+  let todayAnomalyCount = 0;
   const todayByFamily = { gemini4: 0, flash: 0, claude: 0, other: 0 };
 
   let rolling5hTotal = 0;
@@ -1029,6 +1223,12 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
         todayInput += t.inputTokens;
         todayCacheRead += t.cacheReadTokens;
         todayTurns += 1;
+        if (t.cacheAnomaly) todayAnomalyCount += 1;
+        const effSec = t.streamSec > 0.05 ? t.streamSec : t.latencySec > 0.05 ? t.latencySec : 0;
+        if (t.outputTokens > 0 && effSec > 0 && effSec <= 3600) {
+          todayOutTokens += t.outputTokens;
+          todayStreamSec += effSec;
+        }
         todayByFamily[fam] += t.totalTokens;
         if (t.ttftSec > 0 && t.ttftSec < 120) {
           todayTtftSum += t.ttftSec;
@@ -1155,12 +1355,36 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
     cli: conversations.filter((c) => c.surface === 'cli' && !c.parentId).length,
   };
 
+  const speedSourceTurns =
+    activeConv && activeConv.turns.some((t) => t.tps > 0)
+      ? activeConv.turns
+      : allTurns.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+  const speedSeries = speedSourceTurns
+    .filter((t) => t.tps > 0)
+    .slice(-18)
+    .map((t) => ({
+      idx: t.idx,
+      tps: t.tps,
+      ttftSec: Math.round(t.ttftSec * 100) / 100,
+      modelLabel: t.modelLabel,
+      timestampMs: t.timestampMs,
+    }));
+
+  let multiDevice = null;
+  try {
+    multiDevice = syncLocalMetrics(conversations);
+  } catch {
+    multiDevice = null;
+  }
+
   return {
     syncedAt: nowMs,
     surface,
     surfaceCounts,
     activeSession,
     recentSessions,
+    speedSeries,
+    multiDevice,
     today: {
       totalTokens: todayTokens,
       cacheReadTokens: todayCacheRead,
@@ -1168,6 +1392,8 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
       cacheHitRate: computeCacheHitRate(todayInput, todayCacheRead),
       sessionsCount: todaySessionIds.size,
       turnsCount: todayTurns,
+      anomalyCount: todayAnomalyCount,
+      avgTps: todayStreamSec > 0.05 ? Math.round((todayOutTokens / todayStreamSec) * 10) / 10 : 0,
       avgTtftSec: todayTtftCount > 0 ? Math.round((todayTtftSum / todayTtftCount) * 100) / 100 : 0,
       avgLatencySec:
         todayLatencyCount > 0 ? Math.round((todayLatencySum / todayLatencyCount) * 100) / 100 : 0,
@@ -1206,17 +1432,47 @@ export function getSnapshot({ surface = 'all', conversationId = null } = {}) {
 }
 
 /**
- * Compute multi-day analytics and model/project/session drill-downs.
+ * Compute calendar-week/month analytics, Monday-first calendar-year heatmap,
+ * and per-day 24h distribution with model/project/session drill-downs.
  */
-export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {}) {
-  const safeDays = days === 30 ? 30 : days === 14 ? 14 : 7;
+export function getAnalytics({ surface = 'all', period, days, family = 'all' } = {}) {
+  const safePeriod =
+    period === 'month' || (!period && Number(days) >= 20) ? 'month' : 'week';
   const nowMs = Date.now();
   const { conversations } = scanAllConversations();
   const filteredConvs = conversations.filter((c) => matchesSurface(c, surface));
 
-  const todayMidnight = new Date(nowMs);
-  todayMidnight.setHours(0, 0, 0, 0);
-  const cutoffMs = todayMidnight.getTime() - (safeDays - 1) * 86_400_000;
+  const todayDate = new Date(nowMs);
+  todayDate.setHours(0, 0, 0, 0);
+  const todayKey = localDayKey(todayDate.getTime());
+  const currentYear = todayDate.getFullYear();
+
+  let startDate;
+  let bucketCount;
+  let periodLabel;
+  let periodRangeLabel;
+  if (safePeriod === 'week') {
+    const diffToMon = (todayDate.getDay() + 6) % 7;
+    startDate = new Date(currentYear, todayDate.getMonth(), todayDate.getDate() - diffToMon, 0, 0, 0, 0);
+    bucketCount = 7;
+    const endDate = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + 6);
+    periodLabel = '本周';
+    periodRangeLabel = `${startDate.getMonth() + 1}/${startDate.getDate()}–${endDate.getMonth() + 1}/${endDate.getDate()}`;
+  } else {
+    startDate = new Date(currentYear, todayDate.getMonth(), 1, 0, 0, 0, 0);
+    bucketCount = new Date(currentYear, todayDate.getMonth() + 1, 0).getDate();
+    periodLabel = '本月';
+    periodRangeLabel = `${currentYear}年${todayDate.getMonth() + 1}月`;
+  }
+
+  const cutoffMs = startDate.getTime();
+  const periodEndDate = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + bucketCount, 0, 0, 0, 0);
+  const periodEndMs = Math.min(periodEndDate.getTime(), nowMs + 60_000);
+
+  const yearStart = new Date(currentYear, 0, 1, 0, 0, 0, 0);
+  const yearEnd = new Date(currentYear + 1, 0, 1, 0, 0, 0, 0);
+  const yearStartMs = yearStart.getTime();
+  const yearMaxMs = Math.min(yearEnd.getTime(), nowMs + 60_000);
 
   const matchingTurns = [];
   const sessionIds = new Set();
@@ -1224,6 +1480,9 @@ export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {})
   const byProjectMap = new Map();
   const bySessionList = [];
   const byFamily = { gemini4: 0, flash: 0, claude: 0, other: 0 };
+
+  const yearDayMap = new Map();
+  const hourlyByDayMap = new Map();
 
   let totalTokens = 0;
   let inputTokens = 0;
@@ -1241,8 +1500,32 @@ export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {})
     let sessModel = '';
 
     for (const t of conv.turns) {
-      if (t.timestampMs < cutoffMs) continue;
       if (family && family !== 'all' && t.family !== family) continue;
+
+      if (t.timestampMs >= yearStartMs && t.timestampMs < yearMaxMs) {
+        const dk = localDayKey(t.timestampMs);
+        if (dk.startsWith(`${currentYear}-`)) {
+          const yEntry = yearDayMap.get(dk) || { t: 0, n: 0, inTok: 0, crTok: 0 };
+          yEntry.t += t.totalTokens;
+          yEntry.n += 1;
+          yEntry.inTok += t.inputTokens;
+          yEntry.crTok += t.cacheReadTokens;
+          yearDayMap.set(dk, yEntry);
+
+          const hr = new Date(t.timestampMs).getHours();
+          let hArr = hourlyByDayMap.get(dk);
+          if (!hArr) {
+            hArr = Array.from({ length: 24 }, () => [0, 0]);
+            hourlyByDayMap.set(dk, hArr);
+          }
+          if (hArr[hr]) {
+            hArr[hr][0] += t.totalTokens;
+            hArr[hr][1] += 1;
+          }
+        }
+      }
+
+      if (t.timestampMs < cutoffMs || t.timestampMs > periodEndMs) continue;
 
       matchingTurns.push(t);
       sessionIds.add(conv.id);
@@ -1323,7 +1606,7 @@ export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {})
     }
   }
 
-  const daily = buildDailyBuckets(matchingTurns, safeDays, nowMs);
+  const daily = buildCalendarRangeBuckets(matchingTurns, startDate, bucketCount, todayKey, safePeriod);
   const byModel = Array.from(byModelMap.values())
     .map((m) => ({
       name: m.name,
@@ -1352,11 +1635,121 @@ export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {})
 
   bySessionList.sort((a, b) => b.totalTokens - a.totalTokens);
 
+  const isLeapYear = (currentYear % 4 === 0 && currentYear % 100 !== 0) || currentYear % 400 === 0;
+  const daysInYear = isLeapYear ? 366 : 365;
+  const jan1WeekdayMon0 = (yearStart.getDay() + 6) % 7; // 0=Mon..6=Sun
+  const trailingPads = (7 - ((jan1WeekdayMon0 + daysInYear) % 7)) % 7;
+
+  let maxHeatTokens = 0;
+  for (const [dk, v] of yearDayMap.entries()) {
+    if (dk <= todayKey && v.t > maxHeatTokens) {
+      maxHeatTokens = v.t;
+    }
+  }
+
+  const cells = [];
+  for (let p = 0; p < jan1WeekdayMon0; p += 1) {
+    cells.push({ pad: true, row: p, col: 0 });
+  }
+
+  let activeDays = 0;
+  let todayCol = 0;
+  for (let i = 0; i < daysInYear; i += 1) {
+    const d = new Date(currentYear, 0, 1 + i);
+    const dk = localDayKey(d.getTime());
+    const slot = jan1WeekdayMon0 + i;
+    const row = slot % 7;
+    const col = Math.floor(slot / 7);
+    const isToday = dk === todayKey;
+    const isFuture = dk > todayKey;
+    if (isToday) todayCol = col;
+
+    const val = yearDayMap.get(dk) || { t: 0, n: 0, inTok: 0, crTok: 0 };
+    const effectiveTokens = isFuture ? 0 : val.t;
+    const effectiveTurns = isFuture ? 0 : val.n;
+    if (!isFuture && effectiveTokens > 0) activeDays += 1;
+
+    let level = 0;
+    if (!isFuture && effectiveTokens > 0 && maxHeatTokens > 0) {
+      const ratio = effectiveTokens / maxHeatTokens;
+      level = ratio > 0.75 ? 4 : ratio > 0.5 ? 3 : ratio > 0.25 ? 2 : 1;
+    }
+
+    cells.push({
+      d: dk,
+      t: effectiveTokens,
+      n: effectiveTurns,
+      l: level,
+      ch: !isFuture ? computeCacheHitRate(val.inTok, val.crTok) : 0,
+      row,
+      col,
+      isToday,
+      isFuture,
+    });
+  }
+
+  for (let p = 0; p < trailingPads; p += 1) {
+    const slot = jan1WeekdayMon0 + daysInYear + p;
+    cells.push({
+      pad: true,
+      row: slot % 7,
+      col: Math.floor(slot / 7),
+    });
+  }
+
+  const heatmapYear = {
+    year: currentYear,
+    todayKey,
+    todayCol,
+    totalCols: Math.ceil(cells.length / 7),
+    daysInYear,
+    activeDays,
+    leadingPads: jan1WeekdayMon0,
+    trailingPads,
+    cells,
+  };
+
+  const hourlyByDay = {};
+  for (const [dk, hArr] of hourlyByDayMap.entries()) {
+    if (dk > todayKey) continue;
+    const sparse = {};
+    for (let h = 0; h < 24; h += 1) {
+      if (hArr[h][0] > 0 || hArr[h][1] > 0) {
+        sparse[h] = [hArr[h][0], hArr[h][1]];
+      }
+    }
+    if (Object.keys(sparse).length > 0) {
+      hourlyByDay[dk] = sparse;
+    }
+  }
+
+  const todaySparse = hourlyByDay[todayKey] || {};
+  const hourly24 = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    label: String(hour).padStart(2, '0'),
+    totalTokens: todaySparse[hour]?.[0] || 0,
+    turnsCount: todaySparse[hour]?.[1] || 0,
+  }));
+
+  let multiDevice = null;
+  try {
+    multiDevice = syncLocalMetrics(conversations);
+  } catch {
+    multiDevice = null;
+  }
+
   return {
     surface,
-    days: safeDays,
-    family,
+    period: safePeriod,
+    periodLabel,
+    periodRangeLabel,
+    days: bucketCount,
+    todayKey,
     daily,
+    heatmapYear,
+    hourlyByDay,
+    hourly24,
+    multiDevice,
     totals: {
       totalTokens,
       inputTokens,
@@ -1375,10 +1768,196 @@ export function getAnalytics({ surface = 'all', days = 7, family = 'all' } = {})
   };
 }
 
+function readHookToolMetrics() {
+  const filePath = path.join(resolvePluginDataDir(), 'tool-metrics.jsonl');
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const out = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        out.push(JSON.parse(trimmed));
+      } catch {
+        // skip partial line
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Inspect a single conversation DB quickly for synchronous PostInvocation lifecycle hooks.
+ */
+export function inspectSingleConversation(conversationId) {
+  if (!conversationId || typeof conversationId !== 'string') return null;
+  const safeId = path.basename(conversationId.replace(/[^a-zA-Z0-9._-]/g, ''));
+  if (!safeId) return null;
+
+  const rootGeminiDir = resolveGeminiDir();
+  const candidates = [
+    path.join(rootGeminiDir, 'antigravity', 'conversations', `${safeId}.db`),
+    path.join(rootGeminiDir, 'antigravity-cli', 'conversations', `${safeId}.db`),
+  ];
+  const dbPath = candidates.find((p) => fs.existsSync(p));
+  if (!dbPath) return null;
+
+  const parsed = parseConversationDb(dbPath, null, null);
+  if (!parsed || !parsed.turns || parsed.turns.length === 0) return null;
+
+  const ctx = resolveContextState(parsed.turns);
+  const latest = parsed.turns[parsed.turns.length - 1];
+  const prev = parsed.turns.length >= 2 ? parsed.turns[parsed.turns.length - 2] : null;
+  return {
+    conversationId: safeId,
+    contextUsed: ctx.contextUsed,
+    contextLimit: ctx.contextLimit,
+    contextPct: ctx.contextPct,
+    alertLevel: ctx.alertLevel,
+    modelLabel: ctx.modelLabel,
+    latestTurnIdx: latest.idx,
+    cacheAnomaly: Boolean(latest.cacheAnomaly),
+    cacheAnomalyReason: latest.cacheAnomalyReason || '',
+    cacheHitRate: latest.cacheHitRate,
+    prevCacheHitRate: prev ? prev.cacheHitRate : null,
+  };
+}
+
+/**
+ * Return single-request audit log, cache-drop anomalies, error steps, and tool stats.
+ */
+export function getAudit({ surface = 'all', onlyAnomalies = false } = {}) {
+  const { conversations } = scanAllConversations();
+  const filtered = conversations.filter((c) => matchesSurface(c, surface));
+
+  const allRequests = [];
+  const allErrors = [];
+  const toolAgg = new Map();
+
+  const bumpTool = (name, { ok = true, durationSec = 0, fromHook = false } = {}) => {
+    if (!name) return;
+    const entry = toolAgg.get(name) || {
+      name,
+      calls: 0,
+      errorCount: 0,
+      durSum: 0,
+      durCount: 0,
+      hookCalls: 0,
+    };
+    entry.calls += 1;
+    if (!ok) entry.errorCount += 1;
+    if (durationSec > 0 && durationSec <= 3600) {
+      entry.durSum += durationSec;
+      entry.durCount += 1;
+    }
+    if (fromHook) entry.hookCalls += 1;
+    toolAgg.set(name, entry);
+  };
+
+  for (const conv of filtered) {
+    for (const t of conv.turns) {
+      allRequests.push({
+        convId: conv.id,
+        convTitle: conv.title,
+        project: conv.project,
+        surface: conv.surface,
+        idx: t.idx,
+        timestampMs: t.timestampMs,
+        modelLabel: t.modelLabel,
+        family: t.family,
+        totalTokens: t.totalTokens,
+        inputTokens: t.inputTokens,
+        cacheReadTokens: t.cacheReadTokens,
+        outputTokens: t.outputTokens,
+        cacheHitRate: t.cacheHitRate,
+        cacheAnomaly: Boolean(t.cacheAnomaly),
+        cacheAnomalyReason: t.cacheAnomalyReason || '',
+        tps: t.tps,
+        ttftSec: Math.round(t.ttftSec * 100) / 100,
+        latencySec: Math.round(t.latencySec * 100) / 100,
+      });
+    }
+    for (const err of conv.errorSteps || []) {
+      allErrors.push({
+        ...err,
+        convId: conv.id,
+        convTitle: conv.title,
+        project: conv.project,
+        surface: conv.surface,
+      });
+    }
+    for (const tc of conv.toolCalls || []) {
+      bumpTool(tc.toolName, { ok: tc.ok, durationSec: tc.durationSec, fromHook: false });
+    }
+  }
+
+  const hookEntries = readHookToolMetrics();
+  for (const h of hookEntries) {
+    if (h && typeof h.tool === 'string') {
+      bumpTool(h.tool, { ok: h.ok !== false, durationSec: 0, fromHook: true });
+    }
+  }
+
+  allRequests.sort((a, b) => b.timestampMs - a.timestampMs);
+  const anomalyCount = allRequests.filter((r) => r.cacheAnomaly).length;
+  const recentRequests = (onlyAnomalies ? allRequests.filter((r) => r.cacheAnomaly) : allRequests).slice(0, 40);
+
+  allErrors.sort((a, b) => b.timestampMs - a.timestampMs);
+  const toolStats = Array.from(toolAgg.values())
+    .map((e) => ({
+      name: e.name,
+      calls: e.calls,
+      errorCount: e.errorCount,
+      errorRate: e.calls > 0 ? Math.round((e.errorCount / e.calls) * 1000) / 10 : 0,
+      avgDurationSec: e.durCount > 0 ? Math.round((e.durSum / e.durCount) * 100) / 100 : 0,
+      hookCalls: e.hookCalls,
+    }))
+    .sort((a, b) => b.calls - a.calls)
+    .slice(0, 20);
+
+  return {
+    surface,
+    onlyAnomalies: Boolean(onlyAnomalies),
+    totalRequests: allRequests.length,
+    anomalyCount,
+    recentRequests,
+    recentErrors: allErrors.slice(0, 25),
+    toolStats,
+    hookMetricsCount: hookEntries.length,
+  };
+}
+
 /**
  * Return local SQLite discovery and parser health metrics.
  */
 export function getDiagnostics() {
   const { diagnostics } = scanAllConversations();
-  return diagnostics;
+  const syncInfo = resolveSyncDir();
+  const hookMetrics = readHookToolMetrics();
+  return {
+    ...diagnostics,
+    oneDriveEnabled: syncInfo.enabled,
+    oneDriveSyncDir: syncInfo.syncDir,
+    oneDriveSource: syncInfo.source,
+    toolHookMetricsCount: hookMetrics.length,
+    hooksConfigured: true,
+  };
+}
+
+/**
+ * Manage OneDrive / shared-directory multi-device metrics sync from UI controls.
+ */
+export function runMultiDeviceSync({ action = 'status', syncDir = null } = {}) {
+  if (action === 'disable') {
+    updateSyncConfig({ enabled: false });
+  } else if (action === 'enable') {
+    updateSyncConfig({ enabled: true });
+  } else if (action === 'set_dir') {
+    updateSyncConfig({ enabled: true, syncDir: syncDir || '' });
+  }
+  const { conversations } = scanAllConversations();
+  return syncLocalMetrics(conversations, { force: action === 'sync' || action === 'set_dir' || action === 'enable' });
 }

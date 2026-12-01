@@ -1,11 +1,12 @@
 {
   "name": "token-pulse",
   "displayName": "Token Pulse",
-  "description": "Native Antigravity telemetry panel: live context breakdown, tok/s speed, cache hit rate, 5h/weekly model-pool consumption & rolloff timers, and multi-day analytics.",
-  "version": "1.1.0",
+  "description": "Native Antigravity telemetry panel: live context breakdown, tok/s sparkline, cache-drop & error audit, calendar-year heatmap, OneDrive multi-device sync, and zero-token hooks.",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Token Pulse 查看当前上下文构成、吞吐速度与 5h/本周模型池消耗",
-    "打开 Token Pulse 趋势视图分析近 7 天各模型与项目消耗排行"
+    "打开 Token Pulse 审计近期掉缓存异常与工具报错统计",
+    "打开 Token Pulse 查看本周/本月趋势、自然年热力图与每日 24h 分布"
   ]
 }
