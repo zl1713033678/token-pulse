@@ -80,6 +80,19 @@ body {
   min-height: 100vh;
 }
 
+/* Pinned header: tabs + filters + session selector stay visible while scrolling */
+.sticky-head {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: -10px -10px -6px;
+  padding: 10px 10px 6px;
+  background: var(--color-background-primary, Canvas);
+}
+
 /* Compact Top Bar */
 .top-bar {
   display: flex;
